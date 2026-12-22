@@ -97,7 +97,10 @@ def test_metadata_overrides(tmp_path):
     assert "custom_sensor->set_accuracy_decimals(2);" in code
     assert '"kHz"' in code and 'PROGMEM = "frequency";' not in code
     # Only a unit index is set; the low-byte device-class index is zero.
-    registration = re.search(r'App\.register_sensor\(custom_sensor,.*?,\s*(\d+)\);', code)
+    registration = re.search(
+        r'(?:App\.register_sensor|esphome::Application::configure_sensor)'
+        r'\(custom_sensor,.*?,\s*(\d+)\);', code,
+    )
     assert registration and int(registration.group(1)) & 0xFF == 0
 
 
@@ -158,10 +161,21 @@ def test_dry_offset_codegen():
     code = "\n".join(line.split("//", 1)[0] for line in generated.splitlines())
     assert "hisense_ac::HisenseACDryOffsetNumber(ac)" in code
     assert "set_dry_offset_number(dry_adjustment)" in code
-    for setter, value in [("min_value", "-7"), ("max_value", "7"), ("step", "1")]:
-        assert re.search(rf'dry_adjustment->traits\.set_{setter}\({value}(?:\.0f?)?\)', code)
+    range_assignment = re.search(r'dry_adjustment->set_range\((\w+)\);', code)
+    if range_assignment:
+        table = re.escape(range_assignment.group(1))
+        assert re.search(
+            rf'number::NumberRange {table}\[\] PROGMEM = '
+            r'\{\{\s*-7(?:\.0f?)?,\s*7(?:\.0f?)?,\s*1(?:\.0f?)?\s*\}\};', code,
+        )
+    else:
+        for setter, value in [("min_value", "-7"), ("max_value", "7"), ("step", "1")]:
+            assert re.search(rf'dry_adjustment->traits\.set_{setter}\({value}(?:\.0f?)?\)', code)
     assert "request_dry_offset_test" not in code and "TemplateSelect" not in code
-    registration = re.search(r'App\.register_number\(dry_adjustment,.*?,\s*(\d+)\);', code)
+    registration = re.search(
+        r'(?:App\.register_number|esphome::Application::configure_number)'
+        r'\(dry_adjustment,.*?,\s*(\d+)\);', code,
+    )
     assert registration and int(registration.group(1)) & 0xFFFF == 0  # No unit/device class.
 
 
