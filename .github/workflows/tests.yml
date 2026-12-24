@@ -34,7 +34,7 @@ jobs:
       fail-fast: false
       matrix:
         esphome: [pinned, latest]
-        configuration: [minimal, full, idf, two_instances, dry_offset]
+        configuration: [minimal, full, idf, two_instances, dry_offset, optional_controls]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

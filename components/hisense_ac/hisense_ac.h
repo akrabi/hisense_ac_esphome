@@ -3,6 +3,7 @@
 
 #include "esphome/core/component.h"
 #include "esphome/core/helpers.h"
+#include "esphome/core/preferences.h"
 #include "esphome/components/climate/climate.h"
 #include "esphome/components/sensor/sensor.h"
 #include "esphome/components/binary_sensor/binary_sensor.h"
@@ -30,7 +31,24 @@ public:
     
     void set_temperature_unit(Temperature_Unit unit);
     void set_optimistic(bool optimistic) { optimistic_ = optimistic; }
-    void set_supported_modes(climate::ClimateModeMask modes) { supported_modes_ = modes; }
+    void set_supported_modes(climate::ClimateModeMask modes) {
+        supported_modes_ = modes;
+        transport_.set_auto_mode_enabled(modes.count(climate::CLIMATE_MODE_AUTO) != 0);
+    }
+    void set_supported_fan_modes(climate::ClimateFanModeMask modes) { supported_fan_modes_ = modes; }
+    void set_medium_fan_speeds(bool med_low, bool med_high) {
+        med_low_fan_ = med_low;
+        med_high_fan_ = med_high;
+        transport_.set_five_speed_fan(med_low || med_high);
+    }
+    void set_quiet_preset(bool supported) { quiet_preset_ = supported; }
+    void set_preset_feedback(bool enabled) {
+        preset_feedback_ = enabled;
+        transport_.set_preset_feedback(enabled);
+    }
+    void set_restore_last_settings(bool enabled) { restore_last_settings_ = enabled; }
+    void set_beep(bool enabled) { transport_.set_beep(enabled); }
+    void set_beep_switch(switch_::Switch *beep_switch) { beep_switch_ = beep_switch; }
     void set_supported_swing_modes(climate::ClimateSwingModeMask modes) { supported_swing_modes_ = modes; }
     void set_supported_presets(climate::ClimatePresetMask presets) { supported_presets_ = presets; }
     void set_communication_connected(binary_sensor::BinarySensor *sensor) { communication_connected_ = sensor; }
@@ -76,6 +94,12 @@ public:
     sensor::Sensor *indoor_humidity_status{nullptr};
 
 private:
+    // Kept in flash. A temperature of zero means nothing has been stored yet.
+    struct LastSettings {
+        float temperature;
+        uint8_t fan;
+    };
+
     Temperature_Unit temp_unit{CELSIUS};
     float heat_tgt_temp = NAN;
     float cool_tgt_temp = NAN;
@@ -99,12 +123,22 @@ private:
     uint32_t unknown_warning_at_{0};
     bool has_unknown_warning_{false};
     switch_::Switch *display_switch_{nullptr};
+    switch_::Switch *beep_switch_{nullptr};
     climate::ClimateModeMask supported_modes_{climate::CLIMATE_MODE_OFF, climate::CLIMATE_MODE_COOL,
         climate::CLIMATE_MODE_HEAT, climate::CLIMATE_MODE_FAN_ONLY, climate::CLIMATE_MODE_DRY};
     climate::ClimateSwingModeMask supported_swing_modes_{climate::CLIMATE_SWING_OFF, climate::CLIMATE_SWING_BOTH,
         climate::CLIMATE_SWING_VERTICAL, climate::CLIMATE_SWING_HORIZONTAL};
     climate::ClimatePresetMask supported_presets_{climate::CLIMATE_PRESET_NONE, climate::CLIMATE_PRESET_BOOST,
         climate::CLIMATE_PRESET_ECO};
+    climate::ClimateFanModeMask supported_fan_modes_{climate::CLIMATE_FAN_AUTO, climate::CLIMATE_FAN_LOW,
+        climate::CLIMATE_FAN_MEDIUM, climate::CLIMATE_FAN_HIGH, climate::CLIMATE_FAN_QUIET};
+    bool med_low_fan_{false};
+    bool med_high_fan_{false};
+    bool quiet_preset_{false};
+    bool preset_feedback_{false};
+    bool restore_last_settings_{false};
+    LastSettings last_settings_{};
+    ESPPreferenceObject last_settings_pref_;
     binary_sensor::BinarySensor *communication_connected_{nullptr};
     sensor::Sensor *last_status_age_{nullptr};
     sensor::Sensor *invalid_frame_count_{nullptr};
@@ -121,6 +155,13 @@ private:
     void operation_finished(uint32_t generation, transport::Result result, const transport::Request &request) override;
     void apply_status_();
     void publish_presentation_();
+    void publish_fan_(const transport::Request &shown);
+    void publish_preset_(const transport::Request &shown);
+    bool encode_fan_(const climate::ClimateCall &call, uint8_t &out) const;
+    bool encode_preset_(const climate::ClimateCall &call, uint8_t &out) const;
+    bool turns_on_(const transport::Request &request) const;
+    void add_restored_settings_(transport::Request &request);
+    void remember_settings_(float temperature, uint8_t fan);
     void update_warning_();
     void publish_diagnostics_();
     void publish_dry_offset_();
@@ -136,6 +177,18 @@ public:
 
 protected:
     void write_state(bool state) override;
+    HisenseAC *parent_;
+};
+
+class HisenseACBeepSwitch : public switch_::Switch {
+public:
+    explicit HisenseACBeepSwitch(HisenseAC *parent) : parent_(parent) {}
+
+protected:
+    void write_state(bool state) override {
+        parent_->set_beep(state);
+        publish_state(state);
+    }
     HisenseAC *parent_;
 };
 

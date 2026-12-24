@@ -24,7 +24,7 @@ uint8_t swing(const DeviceStatus &status) {
 bool Engine::matches(const DeviceStatus &s, const Request &r) {
     if ((r.fields & POWER) && s.run_status == 0) return false;
     if (r.fields & MODE) {
-        if (r.mode == MODE_OFF ? s.run_status != 0 : (s.run_status == 0 || s.mode_status != r.mode))
+        if (r.mode == MODE_OFF ? s.run_status != 0 : (s.run_status == 0 || normalize_mode_status(s.mode_status) != r.mode))
             return false;
     }
     if ((r.fields & TEMPERATURE) &&
@@ -37,7 +37,7 @@ bool Engine::matches(const DeviceStatus &s, const Request &r) {
         (s.run_status == 0 || s.mode_status != 3 ||
          (s.temperature_compensation_raw >> 4) != dry_offset_nibble(r.dry_offset)))
         return false;
-    return (r.fields & PRESET) == 0;  // No verified feedback mapping.
+    return !(r.fields & PRESET) || reported_preset(s) == r.preset;
 }
 
 bool Engine::enqueue(const Request &request, uint32_t now, uint32_t &generation) {
@@ -47,11 +47,12 @@ bool Engine::enqueue(const Request &request, uint32_t now, uint32_t &generation)
         ((request.fields & DRY_OFFSET) &&
          (!dry_offset_enabled_ || request.fields != DRY_OFFSET ||
           request.dry_offset < -7 || request.dry_offset > 7 || request.fahrenheit)) ||
-        ((request.fields & MODE) && request.mode > MODE_OFF) ||
+        ((request.fields & MODE) && request.mode > (auto_mode_enabled_ ? MODE_AUTO : MODE_OFF)) ||
         ((request.fields & SWING) && request.swing > 3) ||
-        ((request.fields & PRESET) && request.preset > 2) ||
+        ((request.fields & PRESET) && request.preset > (preset_feedback_ ? PRESET_QUIET : PRESET_ECO)) ||
         ((request.fields & FAN) && request.fan != 0 && request.fan != 2 &&
-         request.fan != 10 && request.fan != 14 && request.fan != 18) ||
+         request.fan != 10 && request.fan != 14 && request.fan != 18 &&
+         !(five_speed_fan_ && (request.fan == 12 || request.fan == 16))) ||
         ((request.fields & TEMPERATURE) && !temperature::normalize(
             request.temperature, request.fahrenheit, normalized.temperature, encoded_temperature)))
         return false;
@@ -74,10 +75,29 @@ void Engine::request_poll() {
         poll_requested_ = true;
 }
 
-bool Engine::add_step_(const uint8_t *data, size_t size, Request expected, Request guard) {
+bool Engine::add_step_(const uint8_t *data, size_t size, Request expected, Request guard, bool best_effort) {
     if (size > MAX_PACKET_SIZE || size == 0 || step_count_ == MAX_STEPS) return false;
-    steps_[step_count_++] = {data, size, expected, guard};
+    steps_[step_count_++] = {data, size, expected, guard, best_effort};
     return true;
+}
+
+bool Engine::add_preset_step_() {
+    const uint8_t preset = current_.request.preset;
+    if (preset != PRESET_NONE && matches(status_, field(PRESET, current_.request))) return true;
+    // Change only what the unit reports as active. With nothing reported,
+    // None clears everything explicitly.
+    const bool clear_all = preset == PRESET_NONE && reported_preset(status_) == PRESET_NONE;
+    ControlFields control;
+    if (preset == PRESET_ECO || status_.eco || clear_all) control.set_eco(preset == PRESET_ECO);
+    if (preset == PRESET_BOOST || status_.boost || clear_all) control.set_boost(preset == PRESET_BOOST);
+    if (preset == PRESET_QUIET || status_.quiet || clear_all) control.set_quiet(preset == PRESET_QUIET);
+    if (preset == PRESET_SLEEP) {
+        if (status_.sleep_status == 0) control.set_sleep(1);  // Keep a profile chosen on the remote.
+    } else if (status_.sleep_status != 0 || clear_all) {
+        control.set_sleep(0);
+    }
+    return control.encode(preset_packet_) &&
+           add_step_(preset_packet_.data, preset_packet_.size, field(PRESET, current_.request), {}, true);
 }
 
 bool Engine::build_steps_() {
@@ -90,10 +110,20 @@ bool Engine::build_steps_() {
         if (r.mode != MODE_OFF && status_.run_status == 0 &&
             !add_step_(on, sizeof(on), field(POWER, r))) return false;
         if (!matches(status_, mode_guard)) {
-            const uint8_t *commands[] = {mode_fan, mode_heat, mode_cool, mode_dry, off};
-            if (!add_step_(commands[r.mode], CMD_SIZE, mode_guard)) return false;
+            if (r.mode == MODE_AUTO) {
+                ControlFields control;
+                control.set_mode(4);
+                if (!control.encode(mode_packet_) ||
+                    !add_step_(mode_packet_.data, mode_packet_.size, mode_guard)) return false;
+            } else {
+                const uint8_t *commands[] = {mode_fan, mode_heat, mode_cool, mode_dry, off};
+                if (!add_step_(commands[r.mode], CMD_SIZE, mode_guard)) return false;
+            }
         }
     }
+    // Boost overrides temperature and fan, so it starts last and ends first.
+    const bool preset_step = preset_feedback_ && (r.fields & PRESET);
+    if (preset_step && r.preset != PRESET_BOOST && !add_preset_step_()) return false;
     if (r.fields & TEMPERATURE) {
         // Always restore after a mode command, even if the old setpoint matches.
         if ((r.fields & MODE) || !matches(status_, field(TEMPERATURE, r))) {
@@ -102,13 +132,23 @@ bool Engine::build_steps_() {
             if (!temperature::normalize(r.temperature, r.fahrenheit, normalized, encoded)) return false;
             if (!encode_temperature(encoded, r.fahrenheit, temperature_packet_)) return false;
             if (!add_step_(temperature_packet_.data, temperature_packet_.size,
-                           field(TEMPERATURE, r), mode_guard)) return false;
+                           field(TEMPERATURE, r), mode_guard, (r.best_effort & TEMPERATURE) != 0)) return false;
         }
     }
-    if ((r.fields & FAN) && !matches(status_, field(FAN, r))) {
+    // A restored fan speed is always sent: the mode packets reset the fan.
+    const bool restore_fan = (r.best_effort & FAN) != 0;
+    if ((r.fields & FAN) && (restore_fan || !matches(status_, field(FAN, r)))) {
         const uint8_t *data = r.fan == 0 ? speed_auto : r.fan == 2 ? speed_mute :
                               r.fan == 10 ? speed_low : r.fan == 14 ? speed_med : speed_max;
-        if (!add_step_(data, CMD_SIZE, field(FAN, r), mode_guard)) return false;
+        size_t size = CMD_SIZE;
+        if (five_speed_fan_) {
+            ControlFields control;
+            control.set_fan(r.fan / 2);
+            if (!control.encode(fan_packet_)) return false;
+            data = fan_packet_.data;
+            size = fan_packet_.size;
+        }
+        if (!add_step_(data, size, field(FAN, r), mode_guard, restore_fan)) return false;
     }
     if (r.fields & SWING) {
         Request before = field(SWING, r);
@@ -128,7 +168,9 @@ bool Engine::build_steps_() {
             }
         }
     }
-    if (r.fields & PRESET) {
+    if (preset_step) {
+        if (r.preset == PRESET_BOOST && !add_preset_step_()) return false;
+    } else if (r.fields & PRESET) {
         unverified_ = true;
         if (!add_step_(r.preset == 1 ? turbo_on : r.preset == 2 ? energysave_on : turbo_off, CMD_SIZE, {}))
             return false;
@@ -220,8 +262,15 @@ void Engine::tick(uint32_t now) {
                 return;
             }
             if (!matches(status_, steps_[step_].guard)) { finish_(Result::PREREQUISITE, now); return; }
-            if (!send_(steps_[step_].data, steps_[step_].size, now)) {
-                finish_(Result::WRITE_FAILED, now); return;
+            {
+                const uint8_t *data = steps_[step_].data;
+                size_t size = steps_[step_].size;
+                CommandPacket silent;
+                if (!beep_ && encode_without_beep(data, size, silent)) {
+                    data = silent.data;
+                    size = silent.size;
+                }
+                if (!send_(data, size, now)) { finish_(Result::WRITE_FAILED, now); return; }
             }
             phase_ = Phase::CONTROL_DRAIN;
             deadline_ = tx_until_ + RESPONSE_TIMEOUT_MS;
@@ -299,10 +348,14 @@ void Engine::receive(const DeviceStatus &status, uint32_t now) {
     } else if (current_.request.fields == DRY_OFFSET &&
                (status.run_status == 0 || status.mode_status != 3)) {
         finish_(Result::PREREQUISITE, now);
-    } else if (matches(status, steps_[step_].expected)) {
+    } else if (matches(status, steps_[step_].expected) ||
+               (steps_[step_].best_effort && confirmation_polls_ >= BEST_EFFORT_POLLS)) {
+        if (!matches(status, steps_[step_].expected)) unverified_ = true;
         if (step_ + 1 == step_count_) {
             auto final = current_.request;
-            final.fields &= ~PRESET;
+            final.fields &= ~(PRESET | final.best_effort);
+            if (preset_feedback_ && (current_.request.fields & PRESET) && final.preset == PRESET_BOOST)
+                final.fields &= ~(TEMPERATURE | FAN);  // Boost overrides both.
             if (!matches(status, final)) return;
             finish_(unverified_ ? Result::UNVERIFIED : Result::CONFIRMED, now);
         } else {

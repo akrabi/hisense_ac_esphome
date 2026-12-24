@@ -24,8 +24,10 @@ from esphome.const import (
     STATE_CLASS_TOTAL_INCREASING,
     DEVICE_CLASS_CONNECTIVITY,
     DEVICE_CLASS_DURATION,
+    ENTITY_CATEGORY_CONFIG,
     ENTITY_CATEGORY_DIAGNOSTIC,
     UNIT_SECOND,
+    CONF_SUPPORTED_FAN_MODES,
     CONF_SUPPORTED_MODES,
     CONF_SUPPORTED_SWING_MODES,
     CONF_SUPPORTED_PRESETS,
@@ -37,6 +39,7 @@ AUTO_LOAD = ['sensor', 'switch', 'binary_sensor', 'number']
 hisense_ac_ns = cg.esphome_ns.namespace('hisense_ac')
 HisenseAC = hisense_ac_ns.class_('HisenseAC', climate.Climate, cg.PollingComponent, uart.UARTDevice)
 HisenseACDisplaySwitch = hisense_ac_ns.class_('HisenseACDisplaySwitch', switch.Switch)
+HisenseACBeepSwitch = hisense_ac_ns.class_('HisenseACBeepSwitch', switch.Switch)
 HisenseACDryOffsetNumber = hisense_ac_ns.class_('HisenseACDryOffsetNumber', number.Number)
 
 CONF_TEMP_UNIT = 'temperature_unit'
@@ -58,7 +61,10 @@ CONF_INDOOR_PIPE_TEMPERATURE = 'indoor_pipe_temperature'
 CONF_INDOOR_HUMIDITY_SETTING = 'indoor_humidity_setting'
 CONF_INDOOR_HUMIDITY_STATUS = 'indoor_humidity_status'
 CONF_DISPLAY = 'display'
+CONF_BEEP = 'beep'
 CONF_OPTIMISTIC = 'optimistic'
+CONF_PRESET_FEEDBACK = 'preset_feedback'
+CONF_RESTORE_LAST_SETTINGS = 'restore_last_settings'
 CONF_DRY_OFFSET = 'dry_offset'
 CONF_COMMUNICATION_CONNECTED = 'communication_connected'
 CONF_LAST_STATUS_AGE = 'last_status_age'
@@ -66,9 +72,14 @@ CONF_INVALID_FRAME_COUNT = 'invalid_frame_count'
 CONF_RESPONSE_TIMEOUT_COUNT = 'response_timeout_count'
 CONF_QUEUE_REJECTION_COUNT = 'queue_rejection_count'
 
-SUPPORTED_MODES = {key: climate.CLIMATE_MODES[key] for key in ("OFF", "COOL", "HEAT", "DRY", "FAN_ONLY")}
+SUPPORTED_MODES = {key: climate.CLIMATE_MODES[key] for key in ("OFF", "COOL", "HEAT", "DRY", "FAN_ONLY", "AUTO")}
 SUPPORTED_SWING_MODES = {key: climate.CLIMATE_SWING_MODES[key] for key in ("OFF", "VERTICAL", "HORIZONTAL", "BOTH")}
-SUPPORTED_PRESETS = {key: climate.CLIMATE_PRESETS[key] for key in ("NONE", "BOOST", "ECO")}
+SUPPORTED_PRESETS = {key: climate.CLIMATE_PRESETS[key] for key in ("NONE", "BOOST", "ECO", "SLEEP")}
+SUPPORTED_FAN_MODES = {key: climate.CLIMATE_FAN_MODES[key] for key in ("AUTO", "LOW", "MEDIUM", "HIGH", "QUIET")}
+# Shown under a custom name, because ESPHome has no standard entry for them.
+PRESET_QUIET = "QUIET"
+FAN_MED_LOW = "MED_LOW"
+FAN_MED_HIGH = "MED_HIGH"
 
 
 def validate_modes(value):
@@ -125,10 +136,19 @@ def validate_dry_offset(config):
     return config
 
 
+def validate_presets(config):
+    extra = {"SLEEP", PRESET_QUIET}.intersection(config.get(CONF_SUPPORTED_PRESETS, []))
+    if extra and not config[CONF_PRESET_FEEDBACK]:
+        raise cv.Invalid(f"supported_presets {', '.join(sorted(extra))} requires preset_feedback: true")
+    return config
+
+
 CONFIG_SCHEMA = cv.All(climate.climate_schema(HisenseAC).extend({
     cv.GenerateID(): cv.declare_id(HisenseAC),
     cv.Optional(CONF_TEMP_UNIT, default='CELSIUS'): cv.enum(TEMP_UNITS, upper=True),
     cv.Optional(CONF_OPTIMISTIC, default=False): cv.boolean,
+    cv.Optional(CONF_PRESET_FEEDBACK, default=False): cv.boolean,
+    cv.Optional(CONF_RESTORE_LAST_SETTINGS, default=False): cv.boolean,
     cv.Optional(CONF_DRY_OFFSET): number.number_schema(
         HisenseACDryOffsetNumber, icon="mdi:water-percent",
     ).extend({
@@ -137,7 +157,10 @@ CONFIG_SCHEMA = cv.All(climate.climate_schema(HisenseAC).extend({
     }),
     cv.Optional(CONF_SUPPORTED_MODES): cv.All(cv.ensure_list(cv.enum(SUPPORTED_MODES, upper=True)), validate_modes),
     cv.Optional(CONF_SUPPORTED_SWING_MODES): cv.ensure_list(cv.enum(SUPPORTED_SWING_MODES, upper=True)),
-    cv.Optional(CONF_SUPPORTED_PRESETS): cv.ensure_list(cv.enum(SUPPORTED_PRESETS, upper=True)),
+    cv.Optional(CONF_SUPPORTED_PRESETS): cv.ensure_list(
+        cv.one_of(*SUPPORTED_PRESETS, PRESET_QUIET, upper=True)),
+    cv.Optional(CONF_SUPPORTED_FAN_MODES): cv.ensure_list(
+        cv.one_of(*SUPPORTED_FAN_MODES, FAN_MED_LOW, FAN_MED_HIGH, upper=True)),
     cv.Optional(CONF_COMMUNICATION_CONNECTED): binary_sensor.binary_sensor_schema(
         device_class=DEVICE_CLASS_CONNECTIVITY, entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
     ),
@@ -160,7 +183,11 @@ CONFIG_SCHEMA = cv.All(climate.climate_schema(HisenseAC).extend({
     cv.Optional(CONF_INDOOR_HUMIDITY_SETTING): HUMIDITY_SENSOR_SCHEMA,
     cv.Optional(CONF_INDOOR_HUMIDITY_STATUS): HUMIDITY_SENSOR_SCHEMA,
     cv.Optional(CONF_DISPLAY): switch.switch_schema(HisenseACDisplaySwitch),
-}).extend(cv.polling_component_schema('5s')).extend(uart.UART_DEVICE_SCHEMA), validate_visual, validate_dry_offset)
+    cv.Optional(CONF_BEEP): switch.switch_schema(
+        HisenseACBeepSwitch, icon="mdi:volume-high", entity_category=ENTITY_CATEGORY_CONFIG,
+        default_restore_mode="RESTORE_DEFAULT_ON",
+    ),
+}).extend(cv.polling_component_schema('5s')).extend(uart.UART_DEVICE_SCHEMA), validate_visual, validate_dry_offset, validate_presets)
 
 
 def validate_exclusive_uart(config):
@@ -172,8 +199,8 @@ def validate_exclusive_uart(config):
     bus = full.get_config_for_path(path)
     if not str(bus[CONF_ID].type).endswith("::IDFUARTComponent"):
         raise cv.Invalid("Hisense requires a dedicated native ESP32 hardware UART")
-    if "debug" in bus or "flow_control_pin" in bus:
-        raise cv.Invalid("Hisense dedicated UART cannot use debug callbacks/dummy receiver or flow control")
+    if "debug" in bus:
+        raise cv.Invalid("Hisense dedicated UART cannot use debug callbacks/dummy receiver")
 
     def references(value):
         if isinstance(value, ID):
@@ -221,9 +248,19 @@ async def to_code(config):
         dry_offset = cg.new_Pvariable(conf[CONF_ID], var)
         await number.register_number(dry_offset, conf, min_value=-7, max_value=7, step=1)
         cg.add(var.set_dry_offset_number(dry_offset))
-    for key in (CONF_SUPPORTED_MODES, CONF_SUPPORTED_SWING_MODES, CONF_SUPPORTED_PRESETS):
+    cg.add(var.set_preset_feedback(config[CONF_PRESET_FEEDBACK]))
+    cg.add(var.set_restore_last_settings(config[CONF_RESTORE_LAST_SETTINGS]))
+    for key in (CONF_SUPPORTED_MODES, CONF_SUPPORTED_SWING_MODES):
         if key in config:
             cg.add(getattr(var, f"set_{key}")(config[key]))
+    if CONF_SUPPORTED_PRESETS in config:
+        presets = config[CONF_SUPPORTED_PRESETS]
+        cg.add(var.set_supported_presets([SUPPORTED_PRESETS[key] for key in presets if key in SUPPORTED_PRESETS]))
+        cg.add(var.set_quiet_preset(PRESET_QUIET in presets))
+    if CONF_SUPPORTED_FAN_MODES in config:
+        fans = config[CONF_SUPPORTED_FAN_MODES]
+        cg.add(var.set_supported_fan_modes([SUPPORTED_FAN_MODES[key] for key in fans if key in SUPPORTED_FAN_MODES]))
+        cg.add(var.set_medium_fan_speeds(FAN_MED_LOW in fans, FAN_MED_HIGH in fans))
     if CONF_COMMUNICATION_CONNECTED in config:
         connected = await binary_sensor.new_binary_sensor(config[CONF_COMMUNICATION_CONNECTED])
         cg.add(var.set_communication_connected(connected))
@@ -244,3 +281,9 @@ async def to_code(config):
         display_switch = cg.new_Pvariable(display_config[CONF_ID], var)
         await switch.register_switch(display_switch, display_config)
         cg.add(var.set_display_switch(display_switch))
+
+    if CONF_BEEP in config:
+        beep_config = config[CONF_BEEP]
+        beep_switch = cg.new_Pvariable(beep_config[CONF_ID], var)
+        await switch.register_switch(beep_switch, beep_config)
+        cg.add(var.set_beep_switch(beep_switch))

@@ -8,8 +8,12 @@ namespace esphome {
 namespace hisense_ac {
 namespace protocol {
 
-constexpr size_t MAX_FRAME_SIZE = 128;
+constexpr size_t MAX_FRAME_SIZE = 160;
 constexpr size_t STATUS_FRAME_SIZE = 82;
+// Some units append a longer tail. The consumed fields keep their positions.
+constexpr bool is_status_frame_size(size_t size) {
+    return size == STATUS_FRAME_SIZE || size == 150 || size == 160;
+}
 // Software recovery threshold, not a hardware-verified bus timing constraint.
 constexpr uint32_t INTER_BYTE_TIMEOUT_MS = 100;
 enum class ParseError { NONE, HEADER, LENGTH, ESCAPE, FOOTER, CHECKSUM, TIMEOUT };
@@ -37,7 +41,7 @@ private:
     ParseError last_error_{ParseError::NONE};
 };
 
-// Validates the envelope, checksum, class and supported 82-byte status layout.
+// Validates the envelope, checksum, class and supported 82-, 150- or 160-byte status layout.
 // Decodes only consumed fields; the remaining payload is opaque.
 // On failure, leaves the caller's last decoded snapshot unchanged.
 bool decode_status(const uint8_t *frame, size_t size, DeviceStatus &status);

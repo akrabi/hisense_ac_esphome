@@ -24,7 +24,7 @@ size - 5, inclusive. Interior `F4` bytes, including checksum bytes, are doubled
 on the wire; each pair contributes one decoded byte. Header/footer markers are
 not stuffed, and stuffing does not change the declared length.
 
-The receive parser accepts **9-128 decoded bytes**. Partial frames expire after
+The receive parser accepts **9-160 decoded bytes**. Partial frames expire after
 100 ms between consumed bytes; this is a software recovery threshold, not a
 measured bus requirement. Invalid headers, lengths, escapes, checksums and
 footers are rejected, with resynchronization at `F4 F5`.
@@ -34,9 +34,9 @@ footers are rejected, with resynchronization at `F4 F5`.
 | Class at offset 13 | Direction / purpose | Component handling |
 | --- | --- | --- |
 | `0x65` | Control command | Sends the requested control bytes |
-| `0x65` | Control response | Recognizes the 82-byte shape for diagnostics only |
+| `0x65` | Control response | Recognizes the status shape for diagnostics only |
 | `0x66` | Status query | Sends a read-only poll |
-| `0x66` | Status response | Decodes only checksum-valid 82-byte frames |
+| `0x66` | Status response | Decodes only checksum-valid 82-, 150- and 160-byte frames |
 
 The status query is:
 
@@ -44,8 +44,9 @@ The status query is:
 F4 F5 00 40 0C 00 00 01 01 FE 01 00 00 66 00 00 00 01 B3 F4 FB
 ```
 
-Other response classes and lengths are not decoded as status. In particular,
-160-byte status variants are unsupported, even when their checksums are valid.
+Other response classes and lengths are not decoded as status. In the 150- and
+160-byte captures, the fields used here have the same offsets as in the 82-byte
+layout. The meaning of the longer tail is unknown, and it is ignored.
 
 ### Control responses (class `0x65`)
 
@@ -64,6 +65,7 @@ An 82-byte status response has length byte `49`, class `66`, data at offsets
 | Offset | Field / decoding |
 | --- | --- |
 | 16 | Fan code; see below |
+| 17 | Sleep profile, used only with `preset_feedback` |
 | 18 | Run: `(byte & 0x0C) >> 2`; mode: `byte >> 4` |
 | 19 | Ordinary target temperature, unsigned |
 | 20 | Room temperature, unsigned |
@@ -71,12 +73,13 @@ An 82-byte status response has length byte `49`, class `66`, data at offsets
 | 22-23 | Humidity setting / reading, signed 8-bit |
 | 26 | Raw compensation byte; upper nibble decoded only for opt-in Dry adjustment |
 | 35 | Horizontal swing: `0x40`; vertical swing: `0x80` |
+| 35-36 | Eco `04`, Boost `02` (offset 35); Quiet `04` (offset 36), used only with `preset_feedback` |
 | 37 | Display backlight: `0x80` |
 | 41-43 | Compressor frequency / setting / sent frequency, unsigned |
 | 44-47 | Outdoor / condenser / exhaust / target exhaust temperatures, signed 8-bit |
 
 Run value zero means Off; nonzero means powered on. Mode codes are `0` Fan,
-`1` Heat, `2` Cool and `3` Dry. Unknown enum values retain the last recognized
+`1` Heat, `2` Cool, `3` Dry and `4`-`7` Auto. Unknown enum values retain the last recognized
 field rather than inventing a new state. Humidity meanings, sensor scaling and
 compressor-field ordering are compatibility mappings, not verified across models.
 Unused bytes still participate in checksum validation.
@@ -242,10 +245,30 @@ encoding is reference-backed, not yet physically validated on that unit;
 horizontal motor capability remains unresolved. A feedback flag alone is not
 proof of louver movement or universal model compatibility.
 
+### Optional control codes
+
+Every control field is `(value << 1) | 1`: the lowest bit marks the field as
+updated, and a zero field is left alone. These codes are sent only for the matching
+[optional controls](configuration/README.md#optional-controls).
+
+| Offset | Function | Values |
+| --- | --- | --- |
+| 16 | Fan, five speeds | Auto `01`, quiet `03`, low `0B`, medium-low `0D`, medium `0F`, medium-high `11`, high `13` |
+| 17 | Sleep | Off `01`, general `03` |
+| 18 | Auto mode | `90` |
+| 23 | Beep | `04` requests a beep; cleared when the beep switch is off |
+| 33 | Eco, Boost | Eco on `30`, off `10`; Boost on `0C`, off `04` |
+| 35 | Quiet | On `30`, off `10` |
+
+The five-speed codes and the Auto, Sleep and Quiet fields are used by
+[taqee/Esphome-Hisense](https://github.com/taqee/Esphome-Hisense), which builds on
+[kadam12g/AEH-W4G2-ESPHome](https://github.com/kadam12g/AEH-W4G2-ESPHome), and documented by
+[fluffyspace/hisense-ac-esphome](https://github.com/fluffyspace/hisense-ac-esphome/blob/main/docs/protocol.md),
+for AEH-W4G2 units. They are not established for other models.
+
 ### Other controls and transaction limits
 
-Preset feedback is unverified;
-sending preset bytes does not imply a confirmed preset.
+Without `preset_feedback`, sending preset bytes does not imply a confirmed preset.
 
 The transaction sequence is **baseline poll -> control -> settle -> confirmation
 poll**. The following are component limits, not device-protocol guarantees:

@@ -32,6 +32,26 @@ inline uint8_t dry_offset_nibble(int8_t offset) {
 // Offset-only KTWDBC command, restricted to -7..7.
 bool encode_dry_offset(int offset, CommandPacket &packet);
 
+// Settings block for controls that have no captured packet. Each field is a value
+// with an update bit just below it, so the AC leaves fields that are not set alone.
+class ControlFields {
+public:
+    void set_mode(uint8_t code);
+    void set_fan(uint8_t code);
+    void set_sleep(uint8_t profile);  // 0 off, 1 general; the remote can also select 2-4.
+    void set_eco(bool on);
+    void set_boost(bool on);
+    void set_quiet(bool on);
+    bool encode(CommandPacket &packet) const;
+
+private:
+    uint8_t payload_[30]{};
+};
+
+// Copy of a control packet without its beep request. The bit is kept in Dry
+// adjustment packets, where the same byte carries the adjustment.
+bool encode_without_beep(const uint8_t *wire, size_t size, CommandPacket &packet);
+
 enum class SwingAxis { HORIZONTAL, VERTICAL };
 
 // Explicit desired value plus update bit for one axis; preserves legacy auxiliary fields.
