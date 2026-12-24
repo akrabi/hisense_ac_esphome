@@ -24,7 +24,7 @@ size - 5, inclusive. Interior `F4` bytes, including checksum bytes, are doubled
 on the wire; each pair contributes one decoded byte. Header/footer markers are
 not stuffed, and stuffing does not change the declared length.
 
-The receive parser accepts **9-128 decoded bytes**. Partial frames expire after
+The receive parser accepts **9-160 decoded bytes**. Partial frames expire after
 100 ms between consumed bytes; this is a software recovery threshold, not a
 measured bus requirement. Invalid headers, lengths, escapes, checksums and
 footers are rejected, with resynchronization at `F4 F5`.
@@ -34,9 +34,9 @@ footers are rejected, with resynchronization at `F4 F5`.
 | Class at offset 13 | Direction / purpose | Component handling |
 | --- | --- | --- |
 | `0x65` | Control command | Sends the requested control bytes |
-| `0x65` | Control response | Recognizes the 82-byte shape for diagnostics only |
+| `0x65` | Control response | Recognizes the status shape for diagnostics only |
 | `0x66` | Status query | Sends a read-only poll |
-| `0x66` | Status response | Decodes only checksum-valid 82-byte frames |
+| `0x66` | Status response | Decodes only checksum-valid 82-, 150- and 160-byte frames |
 
 The status query is:
 
@@ -44,8 +44,9 @@ The status query is:
 F4 F5 00 40 0C 00 00 01 01 FE 01 00 00 66 00 00 00 01 B3 F4 FB
 ```
 
-Other response classes and lengths are not decoded as status. In particular,
-160-byte status variants are unsupported, even when their checksums are valid.
+Other response classes and lengths are not decoded as status. In the 150- and
+160-byte captures, the fields used here have the same offsets as in the 82-byte
+layout. The meaning of the longer tail is unknown, and it is ignored.
 
 ### Control responses (class `0x65`)
 
