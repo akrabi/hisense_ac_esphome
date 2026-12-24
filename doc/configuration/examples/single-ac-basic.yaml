@@ -1,0 +1,59 @@
+# One AC with all climate controls and no sensors.
+# Remove any option that you do not need; every one of them is optional.
+substitutions:
+  device_name: "hisense-ac"
+  friendly_name: "Hisense AC"
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32dev
+  framework:
+    type: arduino
+
+external_components:
+  - source: github://akrabi/hisense_ac_esphome
+    components: [hisense_ac]
+
+logger:
+  baud_rate: 0
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  platform: esphome
+  password: !secret ota_pass
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_pass
+
+uart:
+  id: ac_uart
+  tx_pin: GPIO17
+  rx_pin:
+    number: GPIO16
+    mode: INPUT_PULLUP
+  baud_rate: 9600
+  # Only for adapters with DE and RE pins (joined together), such as MAX485
+  # boards. Remove it for adapters that switch direction automatically.
+  flow_control_pin: GPIO5
+
+climate:
+  - platform: hisense_ac
+    name: None
+    uart_id: ac_uart
+    optimistic: true
+    supported_modes: ["OFF", AUTO, COOL, HEAT, DRY, FAN_ONLY]
+    supported_fan_modes: [AUTO, QUIET, LOW, MED_LOW, MEDIUM, MED_HIGH, HIGH]
+    supported_presets: [NONE, ECO, BOOST, SLEEP, QUIET]
+    preset_feedback: true
+    restore_last_settings: true
+    display:
+      name: "Display"
+    beep:
+      name: "Beep"

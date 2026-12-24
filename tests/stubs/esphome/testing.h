@@ -5,6 +5,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <initializer_list>
 #include <optional>
@@ -44,6 +45,20 @@ public:
     void status_set_warning(const char * = "") { warning = true; }
     void status_clear_warning() { warning = false; }
     bool failed{false}, warning{false};
+};
+// One in-memory flash slot shared by all instances in a test.
+inline std::vector<uint8_t> test_flash;
+struct ESPPreferenceObject {
+    template<typename T> bool load(T *out) const {
+        if (test_flash.size() != sizeof(T)) return false;
+        std::memcpy(out, test_flash.data(), sizeof(T));
+        return true;
+    }
+    template<typename T> bool save(const T *in) const {
+        const auto *bytes = reinterpret_cast<const uint8_t *>(in);
+        test_flash.assign(bytes, bytes + sizeof(T));
+        return true;
+    }
 };
 class PollingComponent : public Component {
 public:
@@ -89,6 +104,8 @@ protected:
 namespace switch_ {
 class Switch {
 public:
+    std::optional<bool> initial_state;
+    std::optional<bool> get_initial_state_with_restore_mode() const { return initial_state; }
     std::vector<bool> publications;
     bool state{false};
     void publish_state(bool value) { state = value; publications.push_back(value); }
@@ -122,10 +139,11 @@ namespace climate {
 enum ClimateMode { CLIMATE_MODE_OFF, CLIMATE_MODE_COOL, CLIMATE_MODE_HEAT, CLIMATE_MODE_FAN_ONLY, CLIMATE_MODE_DRY, CLIMATE_MODE_AUTO };
 enum ClimateFanMode { CLIMATE_FAN_AUTO, CLIMATE_FAN_QUIET, CLIMATE_FAN_LOW, CLIMATE_FAN_MEDIUM, CLIMATE_FAN_HIGH };
 enum ClimateSwingMode { CLIMATE_SWING_OFF, CLIMATE_SWING_HORIZONTAL, CLIMATE_SWING_VERTICAL, CLIMATE_SWING_BOTH };
-enum ClimatePreset { CLIMATE_PRESET_NONE, CLIMATE_PRESET_BOOST, CLIMATE_PRESET_ECO };
+enum ClimatePreset { CLIMATE_PRESET_NONE, CLIMATE_PRESET_BOOST, CLIMATE_PRESET_ECO, CLIMATE_PRESET_SLEEP };
 enum ClimateAction { CLIMATE_ACTION_OFF, CLIMATE_ACTION_IDLE, CLIMATE_ACTION_FAN, CLIMATE_ACTION_COOLING, CLIMATE_ACTION_HEATING, CLIMATE_ACTION_DRYING };
 using ClimateModeMask = std::set<ClimateMode>;
 using ClimateSwingModeMask = std::set<ClimateSwingMode>;
+using ClimateFanModeMask = std::set<ClimateFanMode>;
 using ClimatePresetMask = std::set<ClimatePreset>;
 constexpr int CLIMATE_SUPPORTS_CURRENT_TEMPERATURE = 1, CLIMATE_SUPPORTS_ACTION = 2;
 class ClimateCall {
@@ -135,6 +153,11 @@ public:
     std::optional<ClimateSwingMode> requested_swing;
     std::optional<ClimatePreset> requested_preset;
     std::optional<float> requested_temperature;
+    std::string requested_custom_fan, requested_custom_preset;
+    bool has_custom_fan_mode() const { return !requested_custom_fan.empty(); }
+    bool has_custom_preset() const { return !requested_custom_preset.empty(); }
+    const std::string &get_custom_fan_mode() const { return requested_custom_fan; }
+    const std::string &get_custom_preset() const { return requested_custom_preset; }
     const auto &get_mode() const { return requested_mode; }
     const auto &get_fan_mode() const { return requested_fan; }
     const auto &get_swing_mode() const { return requested_swing; }
@@ -148,7 +171,7 @@ public:
     void set_visual_max_temperature(float) {}
     void set_visual_temperature_step(float) {}
     void set_supported_modes(ClimateModeMask values) { modes = values; }
-    void set_supported_fan_modes(std::initializer_list<ClimateFanMode>) {}
+    void set_supported_fan_modes(ClimateFanModeMask) {}
     void set_supported_swing_modes(ClimateSwingModeMask values) { swings = values; }
     void set_supported_presets(ClimatePresetMask values) { presets = values; }
     bool supports_mode(ClimateMode value) const { return modes.count(value); }
@@ -168,6 +191,15 @@ struct Publication {
 };
 class Climate {
 public:
+    std::vector<std::string> custom_fans, custom_presets;
+    std::string custom_fan, custom_preset;
+    void set_supported_custom_fan_modes(std::initializer_list<const char *> v) { custom_fans.assign(v.begin(), v.end()); }
+    void set_supported_custom_presets(std::initializer_list<const char *> v) { custom_presets.assign(v.begin(), v.end()); }
+    void clear_custom_fan_mode_() { custom_fan.clear(); }
+    void clear_custom_preset_() { custom_preset.clear(); }
+    void set_custom_fan_mode_(const char *value) { fan_mode.reset(); custom_fan = value; }
+    void set_custom_preset_(const char *value) { preset.reset(); custom_preset = value; }
+    template<typename T> ESPPreferenceObject make_entity_preference() { return {}; }
     virtual void control(const ClimateCall &) {}
     virtual ClimateTraits traits() { return {}; }
     ClimateMode mode{CLIMATE_MODE_OFF};

@@ -13,7 +13,6 @@ ROOT = Path(__file__).resolve().parents[1]
     ("shared", "exclusive UART ownership"),
     ("write", "exclusive UART ownership"),
     ("debug", "debug callbacks"),
-    ("flow_control", "flow control"),
     ("baud", "baud rate 9600"),
     ("parity", "parity NONE"),
     ("stop_bits", "1 stop bits"),
@@ -35,8 +34,6 @@ def test_reject_unsafe_uart(case, expected):
         }]
     elif case == "debug":
         config["uart"]["debug"] = {"dummy_receiver": True}
-    elif case == "flow_control":
-        config["uart"]["flow_control_pin"] = "GPIO18"
     elif case in ("missing_rx", "missing_tx"):
         config["uart"].pop("rx_pin" if case == "missing_rx" else "tx_pin")
     else:

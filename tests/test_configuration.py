@@ -108,12 +108,16 @@ def test_metadata_overrides(tmp_path):
     ("supported_modes", ["OFF", "COOL"], True),
     ("supported_modes", ["OFF"], True),
     ("supported_modes", ["COOL"], False),
-    ("supported_modes", ["OFF", "AUTO"], False),
+    ("supported_modes", ["OFF", "AUTO"], True),
+    ("supported_modes", ["OFF", "HEAT_COOL"], False),
     ("supported_swing_modes", ["OFF", "VERTICAL"], True),
     ("supported_swing_modes", ["DIAGONAL"], False),
     ("supported_presets", [], True),
     ("supported_presets", ["ECO"], True),
     ("supported_presets", ["SLEEP"], False),
+    ("supported_presets", ["QUIET"], False),
+    ("supported_fan_modes", ["AUTO", "LOW", "MED_LOW", "MEDIUM", "MED_HIGH", "HIGH", "QUIET"], True),
+    ("supported_fan_modes", ["TURBO"], False),
 ])
 def test_capability_subsets(tmp_path, key, value, valid):
     config = yaml.safe_load((ROOT / "tests" / "minimal.yaml").read_text())
@@ -199,3 +203,23 @@ def test_dry_offset_rejects_unsupported_options(tmp_path, key, value):
         cwd=ROOT, capture_output=True, text=True,
     )
     assert result.returncode != 0, result.stdout + result.stderr
+
+
+def test_optional_controls_codegen(tmp_path):
+    config = yaml.safe_load((ROOT / "tests" / "optional_controls.yaml").read_text())
+    config["external_components"][0]["source"]["path"] = str(ROOT / "components")
+    config["esphome"]["build_path"] = str(tmp_path / "build")
+    path = tmp_path / "optional.yaml"
+    path.write_text(yaml.safe_dump(config))
+    result = subprocess.run(
+        [sys.executable, "-m", "esphome", "compile", str(path), "--only-generate"],
+        cwd=ROOT, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    code = (tmp_path / "build" / "src" / "main.cpp").read_text()
+    for call in (
+        "ac->set_preset_feedback(true);", "ac->set_restore_last_settings(true);",
+        "ac->set_quiet_preset(true);", "ac->set_medium_fan_speeds(true, true);",
+        "ac->set_beep_switch(", "ac_uart->set_flow_control_pin(",
+    ):
+        assert call in code

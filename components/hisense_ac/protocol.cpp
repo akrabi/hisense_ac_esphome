@@ -16,6 +16,7 @@ constexpr uint8_t STATUS_CLASS = 0x66;
 
 enum StatusOffset : size_t {
     WIND = 16,
+    SLEEP = 17,
     MODE_RUN = 18,
     SETPOINT = 19,
     ROOM_TEMPERATURE = 20,
@@ -23,7 +24,8 @@ enum StatusOffset : size_t {
     HUMIDITY_SETTING = 22,
     HUMIDITY = 23,
     TEMPERATURE_COMPENSATION = 26,
-    SWING = 35,
+    SWING = 35,  // Also Eco and Boost.
+    QUIET = 36,
     DISPLAY_STATE = 37,
     COMPRESSOR_FREQUENCY = 41,
     COMPRESSOR_SETTING = 42,
@@ -37,6 +39,9 @@ constexpr uint8_t RUN_MASK = 0x0C;
 constexpr uint8_t HORIZONTAL_SWING_MASK = 0x40;
 constexpr uint8_t VERTICAL_SWING_MASK = 0x80;
 constexpr uint8_t BACK_LED_MASK = 0x80;
+constexpr uint8_t ECO_MASK = 0x04;
+constexpr uint8_t BOOST_MASK = 0x02;
+constexpr uint8_t QUIET_MASK = 0x04;
 
 uint16_t read_be16(const uint8_t *bytes) {
     return static_cast<uint16_t>((static_cast<uint16_t>(bytes[0]) << 8) | bytes[1]);
@@ -181,6 +186,10 @@ bool decode_status(const uint8_t *frame, size_t size, DeviceStatus &status) {
     decoded.wind_status = frame[WIND];
     decoded.run_status = (frame[MODE_RUN] & RUN_MASK) >> 2;
     decoded.mode_status = frame[MODE_RUN] >> 4;
+    decoded.sleep_status = frame[SLEEP];
+    decoded.eco = (frame[SWING] & ECO_MASK) != 0;
+    decoded.boost = (frame[SWING] & BOOST_MASK) != 0;
+    decoded.quiet = (frame[QUIET] & QUIET_MASK) != 0;
     decoded.indoor_temperature_setting = frame[SETPOINT];
     decoded.temperature_compensation_raw = frame[TEMPERATURE_COMPENSATION];
     decoded.indoor_temperature_status = frame[ROOM_TEMPERATURE];

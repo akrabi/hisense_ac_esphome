@@ -21,7 +21,8 @@ depends on the model and protocol, not the brand alone.
 - **Troubleshoot with useful feedback:** optional connection health, status age
   and error counters, plus detailed protocol logs.
 
-For presets, model-specific [Dry adjustment](doc/configuration/README.md#optional-dry-adjustment)
+For [Auto mode, more fan speeds, Sleep and Quiet, a beep switch and restored settings](doc/configuration/README.md#optional-controls),
+presets, model-specific [Dry adjustment](doc/configuration/README.md#optional-dry-adjustment)
 and feature limitations, see the [configuration guide](doc/configuration/README.md).
 
 [Quick start](#quick-start) | [Compatibility](#compatible-air-conditioners) |
@@ -56,7 +57,8 @@ TOP-INV-140A/180A variants and how to report a new setup.
 ## 🚀 Quick start
 
 You need an ESP32, an RS-485/UART adapter with **automatic direction switching**,
-and the appropriate connector. Adapters requiring DE/RE control are not supported.
+and the appropriate connector. Adapters with DE/RE pins need a
+[direction pin](doc/configuration/README.md#rs485-direction-pin).
 
 ⚠️ **Disconnect AC power at the circuit breaker before opening the unit.** Check
 pinout, supply voltage and logic levels using the

@@ -48,6 +48,18 @@ def test_documented_example(tmp_path, example):
     validate_config(tmp_path / example)
 
 
+@pytest.mark.parametrize("example", ["single-ac-basic.yaml", "single-ac-advanced.yaml"])
+def test_single_file_example(tmp_path, example):
+    (tmp_path / example).write_text(use_local_component((EXAMPLES / example).read_text()))
+    (tmp_path / "secrets.yaml").write_text(yaml.safe_dump({
+        "api_key": base64.b64encode(bytes(range(32))).decode(),
+        "ota_pass": "test-ota-password",
+        "wifi_ssid": "test-network",
+        "wifi_pass": "test-network-password",
+    }))
+    validate_config(tmp_path / example)
+
+
 def test_readme_quick_start(tmp_path):
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert readme.count("```yaml\n") == 1

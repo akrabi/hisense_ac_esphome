@@ -17,6 +17,10 @@ namespace esphome {
 namespace hisense_ac {
 static const char *const TAG = "hisense_ac";
 namespace {
+constexpr const char *FAN_MED_LOW = "Med-Low";
+constexpr const char *FAN_MED_HIGH = "Med-High";
+constexpr const char *PRESET_NAME_QUIET = "Quiet";
+
 const char *result_name(transport::Result result) {
     switch (result) {
         case transport::Result::CONFIRMED: return "CONFIRMED";
@@ -76,6 +80,7 @@ bool encode_mode(climate::ClimateMode mode, uint8_t &out) {
         case climate::CLIMATE_MODE_HEAT: out = 1; return true;
         case climate::CLIMATE_MODE_COOL: out = 2; return true;
         case climate::CLIMATE_MODE_DRY: out = 3; return true;
+        case climate::CLIMATE_MODE_AUTO: out = transport::MODE_AUTO; return true;
         default: return false;
     }
 }
@@ -179,6 +184,21 @@ bool HisenseAC::set_dry_offset(float offset) {
 
 void HisenseAC::setup() {
     started_at_ = millis();
+    if (med_low_fan_ && med_high_fan_) set_supported_custom_fan_modes({FAN_MED_LOW, FAN_MED_HIGH});
+    else if (med_low_fan_) set_supported_custom_fan_modes({FAN_MED_LOW});
+    else if (med_high_fan_) set_supported_custom_fan_modes({FAN_MED_HIGH});
+    if (quiet_preset_) set_supported_custom_presets({PRESET_NAME_QUIET});
+    if (restore_last_settings_) {
+        last_settings_pref_ = make_entity_preference<LastSettings>();
+        if (!last_settings_pref_.load(&last_settings_)) last_settings_ = {};
+    }
+    if (beep_switch_ != nullptr) {
+        const auto beep = beep_switch_->get_initial_state_with_restore_mode();
+        if (beep.has_value()) {
+            set_beep(*beep);
+            beep_switch_->publish_state(*beep);
+        }
+    }
     request_update();
     update_warning_();
     publish_diagnostics_();
@@ -290,7 +310,7 @@ void HisenseAC::operation_finished(uint32_t generation, transport::Result result
     const bool changed = pending_.complete(generation);
     presentation_dirty_ |= changed && optimistic_;
     if (result == transport::Result::UNVERIFIED) {
-        ESP_LOGW("hisense_ac", "Preset bytes sent; preset feedback is unverified, not confirmed.");
+        ESP_LOGW("hisense_ac", "Settings sent, but the AC did not report all of them back.");
         operation_warning_ = true;
     } else if (result == transport::Result::CONFIRMED) {
         if (generation == latest_generation_) operation_warning_ = false;
@@ -308,7 +328,7 @@ void HisenseAC::apply_status_() {
     bool unknown = false;
     const bool valid_target = (temp_unit == CELSIUS && target > 7 && target < 33) ||
                               (temp_unit == FAHRENHEIT && target > 45 && target < 91);
-    const bool valid_mode = status_.run_status == 0 || status_.mode_status <= 3;
+    const bool valid_mode = status_.run_status == 0 || status_.mode_status <= 7;
     const bool offset_mode = dry_offset_number_ != nullptr && status_.mode_status == 3;
     if (offset_mode) {
         // The device's derived Dry target can exceed normal setpoint bounds.
@@ -331,8 +351,8 @@ void HisenseAC::apply_status_() {
         confirmed_.fields |= transport::MODE;
         reported_action_ = climate::CLIMATE_ACTION_OFF;
         has_reported_action_ = true;
-    } else if (status_.mode_status <= 3) {
-        confirmed_.mode = status_.mode_status;
+    } else if (status_.mode_status <= 7) {
+        confirmed_.mode = transport::normalize_mode_status(status_.mode_status);
         confirmed_.fields |= transport::MODE;
         has_reported_action_ = true;
         switch (status_.mode_status) {
@@ -340,6 +360,11 @@ void HisenseAC::apply_status_() {
             case 1: reported_action_ = running ? climate::CLIMATE_ACTION_HEATING : climate::CLIMATE_ACTION_IDLE; break;
             case 2: reported_action_ = running ? climate::CLIMATE_ACTION_COOLING : climate::CLIMATE_ACTION_IDLE; break;
             case 3: reported_action_ = running ? climate::CLIMATE_ACTION_DRYING : climate::CLIMATE_ACTION_IDLE; break;
+            default:  // Auto does not report its direction; the indoor coil shows it.
+                reported_action_ = !running ? climate::CLIMATE_ACTION_IDLE :
+                                   status_.indoor_pipe_temperature < status_.indoor_temperature_status ?
+                                   climate::CLIMATE_ACTION_COOLING : climate::CLIMATE_ACTION_HEATING;
+                break;
         }
     } else unknown = true;
     confirmed_.swing = (status_.left_right ? 1 : 0) | (status_.up_down ? 2 : 0);
@@ -353,6 +378,10 @@ void HisenseAC::apply_status_() {
             break;
         default: unknown = true; break;
     }
+    if (preset_feedback_) {
+        confirmed_.preset = reported_preset(status_);
+        confirmed_.fields |= transport::PRESET;
+    }
     if (unknown && (!has_unknown_warning_ || millis() - unknown_warning_at_ >= 30000)) {
         has_unknown_warning_ = true;
         unknown_warning_at_ = millis();
@@ -363,6 +392,10 @@ void HisenseAC::apply_status_() {
     if (!offset_mode && valid_target && valid_mode && !transport_.busy() &&
         !(pending_.fields() & (transport::MODE | transport::TEMPERATURE)))
         save_target_temperture();
+    // Dry picks its own target and fan; Fan-only has no target. Neither is worth restoring.
+    const bool has_setpoint = status_.run_status != 0 && valid_mode && status_.mode_status != 0 && status_.mode_status != 3;
+    if (has_setpoint && valid_target && !status_.boost && !transport_.busy() && pending_.fields() == 0)
+        remember_settings_(confirmed_.temperature, confirmed_.fan);
     set_sensor(compressor_frequency, status_.compressor_frequency);
     set_sensor(compressor_frequency_setting, status_.compressor_frequency_setting);
     set_sensor(compressor_frequency_send, status_.compressor_frequency_send);
@@ -387,37 +420,56 @@ void HisenseAC::publish_presentation_() {
     else if (shown.fields & transport::TEMPERATURE) target_temperature = shown.temperature;
     else target_temperature = NAN;
     current_temperature = reported_current_;
-    fan_mode.reset();
-    if (shown.fields & transport::FAN) {
-        switch (shown.fan) {
-            case 0: fan_mode = climate::CLIMATE_FAN_AUTO; break;
-            case 2: fan_mode = climate::CLIMATE_FAN_QUIET; break;
-            // Group five physical speeds for display only, not confirmation.
-            case 10: case 12: fan_mode = climate::CLIMATE_FAN_LOW; break;
-            case 14: case 16: fan_mode = climate::CLIMATE_FAN_MEDIUM; break;
-            case 18: fan_mode = climate::CLIMATE_FAN_HIGH; break;
-        }
-    }
+    publish_fan_(shown);
     if (shown.fields & transport::SWING) {
         const climate::ClimateSwingMode swings[] = {climate::CLIMATE_SWING_OFF, climate::CLIMATE_SWING_HORIZONTAL,
                                                     climate::CLIMATE_SWING_VERTICAL, climate::CLIMATE_SWING_BOTH};
         swing_mode = swings[shown.swing];
     }
-    preset.reset(); // Never fabricate a confirmed preset from unverified bits.
-    if (shown.fields & transport::PRESET) {
-        const climate::ClimatePreset presets[] = {climate::CLIMATE_PRESET_NONE, climate::CLIMATE_PRESET_BOOST,
-                                                 climate::CLIMATE_PRESET_ECO};
-        preset = presets[shown.preset];
-    }
+    publish_preset_(shown);
     if (has_reported_action_) action = reported_action_;
     // Climate mode/action have no unknown representation. Before the first
     // report, keep measurements unpublished rather than synthesizing Off.
     if (!(shown.fields & transport::MODE) || !has_reported_action_) return;
     const climate::ClimateMode modes[] = {climate::CLIMATE_MODE_FAN_ONLY, climate::CLIMATE_MODE_HEAT,
                                           climate::CLIMATE_MODE_COOL, climate::CLIMATE_MODE_DRY,
-                                          climate::CLIMATE_MODE_OFF};
+                                          climate::CLIMATE_MODE_OFF, climate::CLIMATE_MODE_AUTO};
     mode = modes[shown.mode];
     publish_state();
+}
+
+void HisenseAC::publish_fan_(const transport::Request &shown) {
+    fan_mode.reset();
+    clear_custom_fan_mode_();
+    if (!(shown.fields & transport::FAN)) return;
+    switch (shown.fan) {
+        case 0: fan_mode = climate::CLIMATE_FAN_AUTO; break;
+        case 2: fan_mode = climate::CLIMATE_FAN_QUIET; break;
+        // Without their own entries, speeds 2 and 4 are grouped for display only.
+        case 12:
+            if (med_low_fan_) { set_custom_fan_mode_(FAN_MED_LOW); break; }
+            [[fallthrough]];
+        case 10: fan_mode = climate::CLIMATE_FAN_LOW; break;
+        case 16:
+            if (med_high_fan_) { set_custom_fan_mode_(FAN_MED_HIGH); break; }
+            [[fallthrough]];
+        case 14: fan_mode = climate::CLIMATE_FAN_MEDIUM; break;
+        case 18: fan_mode = climate::CLIMATE_FAN_HIGH; break;
+    }
+}
+
+void HisenseAC::publish_preset_(const transport::Request &shown) {
+    preset.reset(); // Never fabricate a confirmed preset from unverified bits.
+    clear_custom_preset_();
+    if (!(shown.fields & transport::PRESET)) return;
+    if (shown.preset == PRESET_QUIET) {
+        if (quiet_preset_) set_custom_preset_(PRESET_NAME_QUIET);
+        return;
+    }
+    const climate::ClimatePreset presets[] = {climate::CLIMATE_PRESET_NONE, climate::CLIMATE_PRESET_BOOST,
+                                             climate::CLIMATE_PRESET_ECO, climate::CLIMATE_PRESET_SLEEP};
+    // The remote can start a preset that this configuration does not offer.
+    if (supported_presets_.count(presets[shown.preset])) preset = presets[shown.preset];
 }
 
 void HisenseAC::update_warning_() {
@@ -465,6 +517,68 @@ void HisenseAC::update() {
     request_update();
 }
 
+bool HisenseAC::encode_fan_(const climate::ClimateCall &call, uint8_t &out) const {
+    if (call.has_custom_fan_mode()) {
+        const auto name = call.get_custom_fan_mode();
+        const bool med_low = name == FAN_MED_LOW;
+        out = med_low ? 12 : 16;
+        return med_low ? med_low_fan_ : name == FAN_MED_HIGH && med_high_fan_;
+    }
+    return supported_fan_modes_.count(*call.get_fan_mode()) && encode_fan(*call.get_fan_mode(), out);
+}
+
+bool HisenseAC::encode_preset_(const climate::ClimateCall &call, uint8_t &out) const {
+    if (call.has_custom_preset()) {
+        out = PRESET_QUIET;
+        return quiet_preset_ && call.get_custom_preset() == PRESET_NAME_QUIET;
+    }
+    if (!supported_presets_.count(*call.get_preset())) return false;
+    switch (*call.get_preset()) {
+        case climate::CLIMATE_PRESET_NONE: out = PRESET_NONE; return true;
+        case climate::CLIMATE_PRESET_BOOST: out = PRESET_BOOST; return true;
+        case climate::CLIMATE_PRESET_ECO: out = PRESET_ECO; return true;
+        case climate::CLIMATE_PRESET_SLEEP: out = PRESET_SLEEP; return true;
+        default: return false;
+    }
+}
+
+bool HisenseAC::turns_on_(const transport::Request &request) const {
+    const auto shown = pending_.present(confirmed_, true);
+    return (shown.fields & transport::MODE) && shown.mode == transport::MODE_OFF &&
+           (request.fields & transport::MODE) && request.mode != transport::MODE_OFF;
+}
+
+// After power-on and Boost the unit can fall back to its own temperature and
+// fan speed. Restored values are best effort, so they cannot fail the request.
+void HisenseAC::add_restored_settings_(transport::Request &request) {
+    if (!restore_last_settings_ || last_settings_.temperature == 0) return;
+    const auto shown = pending_.present(confirmed_, true);
+    const uint8_t next_mode = (request.fields & transport::MODE) ? request.mode : shown.mode;
+    const bool boost_ends = preset_feedback_ && shown.preset == PRESET_BOOST &&
+                            (request.fields & transport::PRESET) && request.preset != PRESET_BOOST;
+    if (!turns_on_(request) && !boost_ends) return;
+    if (next_mode == 0 || next_mode == 3 || next_mode == transport::MODE_OFF) return;
+    uint8_t encoded;
+    if (!(request.fields & transport::TEMPERATURE) &&
+        temperature::normalize(last_settings_.temperature, request.fahrenheit, request.temperature, encoded)) {
+        request.fields |= transport::TEMPERATURE;
+        request.best_effort |= transport::TEMPERATURE;
+    }
+    if (!(request.fields & transport::FAN)) {
+        request.fan = last_settings_.fan;
+        // The remote can select speeds that the three-speed packets cannot send.
+        if (!med_low_fan_ && !med_high_fan_ && (request.fan == 12 || request.fan == 16)) request.fan -= 2;
+        request.fields |= transport::FAN;
+        request.best_effort |= transport::FAN;
+    }
+}
+
+void HisenseAC::remember_settings_(float temperature, uint8_t fan) {
+    if (!restore_last_settings_ || (last_settings_.temperature == temperature && last_settings_.fan == fan)) return;
+    last_settings_ = {temperature, fan};
+    last_settings_pref_.save(&last_settings_);
+}
+
 void HisenseAC::control(const climate::ClimateCall &call) {
     ESP_LOGD(TAG, "AC=%p Climate request (ESPHome enums; -1=unset): mode=%d target_present=%u target=%.2fC fan=%d swing=%d preset=%d",
              static_cast<const void *>(this), call.get_mode().has_value() ? static_cast<int>(*call.get_mode()) : -1,
@@ -492,7 +606,12 @@ void HisenseAC::control(const climate::ClimateCall &call) {
             return;
         }
     }
-    const float remembered = request.mode == 1 ? heat_tgt_temp : cool_tgt_temp;
+    if (call.get_preset().has_value() || call.has_custom_preset()) {
+        request.fields |= transport::PRESET;
+        valid &= encode_preset_(call, request.preset);
+    }
+    const bool restoring = restore_last_settings_ && last_settings_.temperature != 0 && turns_on_(request);
+    const float remembered = restoring ? NAN : request.mode == 1 ? heat_tgt_temp : cool_tgt_temp;
     if (call.get_target_temperature().has_value() ||
         ((request.fields & transport::MODE) && (request.mode == 1 || request.mode == 2) && std::isfinite(remembered))) {
         const float target = call.get_target_temperature().has_value() ? *call.get_target_temperature() :
@@ -504,24 +623,15 @@ void HisenseAC::control(const climate::ClimateCall &call) {
             request.fields |= transport::TEMPERATURE;
         }
     }
-    if (call.get_fan_mode().has_value()) {
+    if (call.get_fan_mode().has_value() || call.has_custom_fan_mode()) {
         request.fields |= transport::FAN;
-        valid &= encode_fan(*call.get_fan_mode(), request.fan);
+        valid &= encode_fan_(call, request.fan);
     }
     if (call.get_swing_mode().has_value()) {
         request.fields |= transport::SWING;
         valid &= supported_swing_modes_.count(*call.get_swing_mode()) && encode_swing(*call.get_swing_mode(), request.swing);
     }
-    if (call.get_preset().has_value()) {
-        valid &= supported_presets_.count(*call.get_preset()) != 0;
-        request.fields |= transport::PRESET;
-        switch (*call.get_preset()) {
-            case climate::CLIMATE_PRESET_NONE: request.preset = 0; break;
-            case climate::CLIMATE_PRESET_BOOST: request.preset = 1; break;
-            case climate::CLIMATE_PRESET_ECO: request.preset = 2; break;
-            default: valid = false; break;
-        }
-    }
+    if (valid) add_restored_settings_(request);
     uint32_t generation;
     if (!valid || request.fields == 0) {
         ESP_LOGW("hisense_ac", "Climate call rejected: invalid or unsupported controls.");
@@ -542,6 +652,8 @@ void HisenseAC::control(const climate::ClimateCall &call) {
                                  (context.fields & transport::MODE) ? context.mode : transport::MODE_OFF;
         if (memory_mode == 1) heat_tgt_temp = request.temperature;
         else if (memory_mode == 2) cool_tgt_temp = request.temperature;
+        if (memory_mode != 3)
+            remember_settings_(request.temperature, (request.fields & transport::FAN) ? request.fan : last_settings_.fan);
     }
     accepted_(request, generation);
 }
@@ -567,8 +679,7 @@ climate::ClimateTraits HisenseAC::traits() {
     traits.set_visual_temperature_step(temp_unit == FAHRENHEIT ? 5.0f / 9.0f : 1.0f);
     traits.set_supported_modes(supported_modes_);
     traits.set_supported_swing_modes(supported_swing_modes_);
-    traits.set_supported_fan_modes({climate::CLIMATE_FAN_AUTO, climate::CLIMATE_FAN_LOW,
-                                   climate::CLIMATE_FAN_MEDIUM, climate::CLIMATE_FAN_HIGH, climate::CLIMATE_FAN_QUIET});
+    traits.set_supported_fan_modes(supported_fan_modes_);
     traits.set_supported_presets(supported_presets_);
     return traits;
 }

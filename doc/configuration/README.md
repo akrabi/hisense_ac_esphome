@@ -132,14 +132,14 @@ each step by polling before proceeding; failed confirmation prevents the next
 axis command. Physical horizontal swing support depends on the unit, and a
 reported flag does not establish motor movement. See
 [explicit swing control](../protocol.md#explicit-swing-control).
-Preset commands remain available, but
-preset status bits are unverified: no confirmed preset is fabricated, and sending
-a preset raises an unverified-operation warning.
+Preset commands remain available. By default preset status bits are not used: no
+confirmed preset is fabricated, and sending a preset raises an
+unverified-operation warning. See [preset feedback](#presets-with-feedback).
 
 Each AC requires its own native ESP32 UART, RX and TX, at 9600/8N1.
 Do not share the bus with other devices, `uart.write`, UART debug callbacks,
-manual lambdas that write to the UART, or UART logger output. Component-level
-`flow_control_pin`/RS485 direction management is not supported. These constraints
+manual lambdas that write to the UART, or UART logger output. For adapters with
+DE/RE pins, see [RS485 direction pin](#rs485-direction-pin). These constraints
 allow complete short commands to fit the idle hardware FIFO without waiting for
 line transmission. No blocking flush is used. Arduino and ESP-IDF ESP32
 configurations use the IDF UART backend; other platforms/backends are not covered.
@@ -190,12 +190,81 @@ supported_swing_modes: ["OFF", VERTICAL]
 supported_presets: []
 ```
 
-Defaults advertise all existing component capabilities. Mode subsets must
+Defaults leave out the [optional controls](#optional-controls) below. Mode subsets must
 include `"OFF"`; swing and preset lists may be empty. These are restrictions,
 not automatic detection or support for new protocol variants. Disabled controls
 are rejected even when invoked directly through an automation.
-Named hardware faults and confirmed preset feedback remain unexposed until
+Named hardware faults remain unexposed until
 their bit meanings and model applicability are verified.
+
+## Optional controls
+
+These are off unless you configure them. For one AC, start from
+[single-ac-basic.yaml](examples/single-ac-basic.yaml) (controls only) or
+[single-ac-advanced.yaml](examples/single-ac-advanced.yaml) (controls, sensors and
+diagnostics) and remove what you do not need.
+
+```yaml
+climate:
+  - platform: hisense_ac
+    supported_modes: ["OFF", AUTO, COOL, HEAT, DRY, FAN_ONLY]
+    supported_fan_modes: [AUTO, QUIET, LOW, MED_LOW, MEDIUM, MED_HIGH, HIGH]
+    supported_presets: [NONE, ECO, BOOST, SLEEP, QUIET]
+    preset_feedback: true
+    restore_last_settings: true
+    beep:
+      name: "Beep"
+```
+
+The command and status codes come from other AEH-W4G2 projects; see
+[optional control codes](../protocol.md#optional-control-codes). Other models may
+not support them.
+
+### Auto mode
+
+Add `AUTO` to `supported_modes`. The AC does not report whether Auto is heating or
+cooling, so the climate action is derived from the indoor pipe temperature while
+the compressor runs.
+
+### Five fan speeds
+
+Add `MED_LOW` and/or `MED_HIGH` to `supported_fan_modes`; they appear as `Med-Low`
+and `Med-High`. Either one switches **all** fan commands to the five-speed codes.
+Without them, the existing three-speed packets are sent unchanged.
+
+### Presets with feedback
+
+`preset_feedback: true` reads Eco, Boost, Quiet and Sleep from the status report,
+so presets set on the remote are shown and commands are confirmed. If the AC does
+not report a preset, the request ends with a warning after three status reports.
+`SLEEP` and `QUIET` require this option. A sleep profile chosen on the remote is
+shown as Sleep and kept.
+
+### Restoring the last settings
+
+`restore_last_settings: true` sends the last running temperature and fan speed when
+the AC is turned on in Heat, Cool or Auto, unless the same call sets them. With
+`preset_feedback`, it also does so when Boost ends. The values are kept in flash and
+survive a restart. Missing feedback for a restored value does not fail the request.
+
+### Beep switch
+
+Adds a switch that controls whether commands ask the AC to beep. It starts on and
+remembers its state. Dry adjustment commands are not affected.
+
+### RS485 direction pin
+
+For adapters with DE and RE pins, join both and set the pin on the **UART**. The
+ESP32 UART hardware then switches the direction:
+
+```yaml
+uart:
+  id: ac_uart
+  tx_pin: GPIO17
+  rx_pin: GPIO16
+  baud_rate: 9600
+  flow_control_pin: GPIO5
+```
 
 ## Example ESP32 Setup
 
@@ -242,7 +311,9 @@ For example, a temperature-only request logs
 Targets are Celsius even when `protocol=F`; they are normalized to whole device
 degrees. Mode codes are 0 fan, 1 heat, 2 cool, 3 dry, 4 off; fan codes are
 0 auto, 2 quiet, 10 low, 14 medium, 18 high. Swing codes are 0 off, 1 horizontal,
-2 vertical, 3 both; preset codes are 0 none, 1 boost, 2 eco.
+2 vertical, 3 both; preset codes are 0 none, 1 boost, 2 eco, 3 sleep, 4 quiet.
+With the optional controls, mode 5 is auto and fan codes 12 and 16 are the
+medium-low and medium-high speeds.
 Operation 0 identifies an unassociated poll failure, not a user request.
 
 Raw fan status `1` is also recognized as Auto for reporting and confirmation;

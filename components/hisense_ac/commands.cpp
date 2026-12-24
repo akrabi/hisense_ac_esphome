@@ -91,6 +91,47 @@ bool encode_swing_axis(SwingAxis axis, bool enabled, CommandPacket &packet) {
     return encode_command(body, sizeof(body), packet.data, sizeof(packet.data), packet.size);
 }
 
+namespace {
+constexpr size_t CONTROL_BODY_SIZE = CMD_SIZE - 6;
+constexpr size_t PAYLOAD_OFFSET = 14;  // Decoded frame offset 16.
+constexpr size_t BEEP_OFFSET = 21;     // Decoded frame offset 23.
+constexpr uint8_t BEEP_MASK = 0x04;
+constexpr uint8_t DRY_UPDATE_MASK = 0x08;
+
+constexpr uint8_t with_update_bit(uint8_t value) { return static_cast<uint8_t>((value << 1) | 1); }
+constexpr uint8_t switch_bits(uint8_t update, bool on) {
+    return static_cast<uint8_t>(update | (on ? update << 1 : 0));
+}
+}  // namespace
+
+void ControlFields::set_fan(uint8_t code) { payload_[0] = with_update_bit(code); }
+void ControlFields::set_sleep(uint8_t profile) { payload_[1] = with_update_bit(profile); }
+void ControlFields::set_mode(uint8_t code) { payload_[2] = static_cast<uint8_t>(with_update_bit(code) << 4); }
+void ControlFields::set_eco(bool on) { payload_[17] |= switch_bits(0x10, on); }
+void ControlFields::set_boost(bool on) { payload_[17] |= switch_bits(0x04, on); }
+void ControlFields::set_quiet(bool on) { payload_[19] |= switch_bits(0x10, on); }
+
+bool ControlFields::encode(CommandPacket &packet) const {
+    uint8_t body[CONTROL_BODY_SIZE];
+    std::memcpy(body, TEMPERATURE_BODY, PAYLOAD_OFFSET);
+    std::memcpy(body + PAYLOAD_OFFSET, payload_, sizeof(payload_));
+    body[BEEP_OFFSET] |= BEEP_MASK;
+    return encode_command(body, sizeof(body), packet.data, sizeof(packet.data), packet.size);
+}
+
+bool encode_without_beep(const uint8_t *wire, size_t size, CommandPacket &packet) {
+    packet.size = 0;
+    uint8_t body[CONTROL_BODY_SIZE];
+    size_t used = 0;
+    for (size_t i = 2; i < size && used < sizeof(body); ++i) {
+        body[used++] = wire[i];
+        if (wire[i] == 0xF4) ++i;  // Skip the stuffed copy.
+    }
+    if (used != sizeof(body)) return false;
+    if ((body[BEEP_OFFSET] & DRY_UPDATE_MASK) == 0) body[BEEP_OFFSET] &= static_cast<uint8_t>(~BEEP_MASK);
+    return encode_command(body, sizeof(body), packet.data, sizeof(packet.data), packet.size);
+}
+
 const uint8_t on[] = {
     0xF4, 0xF5, 0x00, 0x40, 0x29, 0x00, 0x00, 0x01, 0x01, 0xFE, 0x01,
     0x00, 0x00, 0x65, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x00,

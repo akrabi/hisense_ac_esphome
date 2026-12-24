@@ -21,6 +21,7 @@ The schedule takes effect once the workflow is merged into the default branch.
 | `full.yaml` | ESP32 Arduino, Fahrenheit, optimism, all sensors/diagnostics |
 | `idf.yaml` | Full configuration on ESP-IDF without Arduino |
 | `two_instances.yaml` | Independent UARTs/components with both unit settings |
+| `optional_controls.yaml` | Auto, five fan speeds, all presets with feedback, beep, restored settings, DE/RE pin |
 | `dry_offset.yaml` | Opt-in -7..7 device-reported Dry adjustment number |
 
 ```powershell
